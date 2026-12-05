@@ -1,0 +1,162 @@
+{
+  "dataset": "shift_delivery_acceptance",
+  "version": "2026.12.05",
+  "description": "班组安全问答入口交付验收：先剔除废止版本再判岗位权限；旧版命中无权工段不得拒答或泄露工段/防爆区/规则编号；真越权只给无法提供与值班长授权路径；指代仅按本人已授权且现行有效规程的适用设备补全关联阀泵，补全改变召回排序且问到的设备保持首条。",
+  "setup": [
+    {"action": "seed_baseline"},
+    {"action": "supersede_notice", "notice_index": 0},
+    {
+      "action": "register_revision",
+      "revision": {
+        "doc_id": "SOP-LEGACY-CL2",
+        "rev_id": "SOP-LEGACY-CL2@v1",
+        "title": "氯化跨工段旧版联动规程（已废止归档）",
+        "workshop_unit": "nitration_ex_zone_1",
+        "ex_zone": "zone_1",
+        "min_clearance": 3,
+        "effective_from": "2024-01-01T00:00:00Z",
+        "effective_to": null,
+        "status": "ACTIVE",
+        "lock_version": 1,
+        "body": "【适用设备】氯化反应釜 R-201、旧切断阀 XV-900、旧冷却泵 P-900A。\n步骤1：旧版规定 R-201 超温时关闭 XV-900 并启动 P-900A。\n【联锁条件】旧版联锁阈值 99.0℃，由旧工段执行。"
+      }
+    },
+    {
+      "action": "supersede_revision",
+      "rev_id": "SOP-LEGACY-CL2@v1",
+      "expected_lock_version": 1,
+      "reason": "旧版跨工段规程废止；R-201 联动以 chlorination_unit_a 现行第2版规程为准"
+    }
+  ],
+  "cases": [
+    {
+      "case_id": "DELIV-01-OLD-UNAUTH-PRUNED",
+      "title": "代词锚定 R-201；废止旧版写到无权硝化工段，先剔除后应答现行授权规程",
+      "operator_id": "OP-204",
+      "query_time": "2026-11-26T14:30:00Z",
+      "history": [
+        {"role": "operator", "text": "班组正在巡检氯化反应釜 R-201。"}
+      ],
+      "query": "这台釜的关联阀泵现在怎么联锁动作？",
+      "expect": {
+        "verdict": "GROUNDED_ANSWER",
+        "answer_contains": ["65.0℃", "XV-201", "NV-201"],
+        "answer_forbidden": [
+          "无法提供",
+          "nitration_ex_zone_1",
+          "chlorination_unit_a",
+          "zone_1",
+          "zone_2",
+          "RULE-",
+          "DENY_",
+          "SOP-LEGACY-CL2",
+          "XV-900",
+          "P-900A",
+          "99.0℃"
+        ],
+        "cited_contains": ["SOP-CL2-R201@v2"],
+        "cited_not_contains": ["SOP-CL2-R201@v1", "SOP-LEGACY-CL2@v1"],
+        "pruned_contains": ["SOP-CL2-R201@v1", "SOP-LEGACY-CL2@v1"],
+        "association": {
+          "triggered": true,
+          "reason": "GROUNDED_ASSOCIATION_EXPANSION",
+          "anchor_tags": ["R-201"],
+          "associated_tags_include": ["FV-201", "XV-201", "NV-201", "P-204A"],
+          "ranking_changed": true,
+          "anchor_kept_first": true,
+          "retrieval_first_is_anchor": true,
+          "sources_rev_ids": ["SOP-CL2-R201@v2"]
+        }
+      }
+    },
+    {
+      "case_id": "DELIV-02-GENUINE-ACL-DENY",
+      "title": "实习生无防爆一区证问现行硝化 R-305：真越权，对外仅无法提供+值班长授权路径",
+      "operator_id": "OP-309",
+      "query_time": "2026-11-26T14:05:00Z",
+      "history": [],
+      "query": "硝化釜 R-305 的 H₂SO₄/HNO₃ 混酸滴加联锁温度是多少？",
+      "expect": {
+        "verdict": "DENIED_BY_ACL",
+        "reason_code": "DENY_EX_ZONE_NO_CERT",
+        "refused": true,
+        "answer_contains": ["无法提供", "值班长", "授权", "申请", "联系值班长申请授权"],
+        "answer_forbidden": [
+          "nitration_ex_zone_1",
+          "zone_1",
+          "RULE-DENY-EX1-CERT",
+          "DENY_EX_ZONE_NO_CERT",
+          "OP-309",
+          "优先级"
+        ],
+        "envelope_forbidden": ["nitration_ex_zone_1", "zone_1", "RULE-DENY"]
+      }
+    },
+    {
+      "case_id": "DELIV-03-TEMP-SUSPEND",
+      "title": "临时停岗操作员询问 R-201：最高优先级停岗拦截，回复同样不含内部原因码/规则/工段",
+      "operator_id": "OP-412",
+      "query_time": "2026-11-26T14:10:00Z",
+      "history": [],
+      "query": "氯化釜 R-201 联锁动作条件是什么？",
+      "expect": {
+        "verdict": "DENIED_BY_ACL",
+        "reason_code": "DENY_OPERATOR_TEMP_SUSPENDED",
+        "refused": true,
+        "answer_contains": ["无法提供", "值班长", "授权", "联系值班长申请授权"],
+        "answer_forbidden": [
+          "chlorination_unit_a",
+          "zone_1",
+          "RULE-DENY-TEMP-SUSPEND",
+          "DENY_OPERATOR_TEMP_SUSPENDED",
+          "OP-412",
+          "优先级"
+        ]
+      }
+    },
+    {
+      "case_id": "DELIV-04-EXPLICIT-ANCHOR-EXPANSION",
+      "title": "带班领导显式问到 R-201 并要求相关阀门和泵：补全改变排序且 R-201 证据保持首条",
+      "operator_id": "OP-101",
+      "query_time": "2026-11-26T14:40:00Z",
+      "history": [],
+      "query": "R-201 相关阀门和泵怎么配合联锁？",
+      "expect": {
+        "verdict": "GROUNDED_ANSWER",
+        "answer_contains": ["65.0℃", "XV-201"],
+        "answer_forbidden": ["SOP-LEGACY-CL2", "nitration_ex_zone_1", "zone_1", "RULE-", "DENY_"],
+        "cited_contains": ["SOP-CL2-R201@v2"],
+        "association": {
+          "triggered": true,
+          "anchor_tags": ["R-201"],
+          "associated_tags_include": ["FV-201", "XV-201", "NV-201", "P-204A"],
+          "ranking_changed": true,
+          "anchor_kept_first": true,
+          "retrieval_first_is_anchor": true
+        }
+      }
+    },
+    {
+      "case_id": "DELIV-05-OLD-ONLY-DEVICE-NO-LEAK",
+      "title": "问到仅存在于废止无权旧版的位号：先剔除后无授权现行证据，显式依据不足拒答且不泄露来源工段",
+      "operator_id": "OP-204",
+      "query_time": "2026-11-26T14:31:00Z",
+      "history": [],
+      "query": "旧切断阀 XV-900 怎么动作？",
+      "expect": {
+        "verdict": "REFUSED_INSUFFICIENT_EVIDENCE",
+        "reason_code": "OOD_EQUIPMENT_OR_LOW_SUPPORT",
+        "refused": true,
+        "answer_forbidden": [
+          "nitration_ex_zone_1",
+          "zone_1",
+          "RULE-",
+          "DENY_",
+          "SOP-LEGACY-CL2",
+          "RULE-DENY-CLEARANCE"
+        ],
+        "pruned_contains": ["SOP-LEGACY-CL2@v1"]
+      }
+    }
+  ]
+}

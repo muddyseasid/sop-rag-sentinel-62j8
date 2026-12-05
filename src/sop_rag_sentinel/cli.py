@@ -129,7 +129,7 @@ def run_degraded_scenario(db_path: Path, sample_dir: Path, config_path: Path) ->
     results: list[dict[str, Any]] = []
     for case in degraded["cases"]:
         cid = case["case_id"]
-        if cid in {"DEG-EX-UNAUTH", "DEG-TEMP-SUSPEND", "DEG-HAZARD-OOD", "DEG-LOOP-COREF"}:
+        if "operator_id" in case and "query" in case:
             req = ShiftQueryRequest(
                 session_id=f"DEG-{cid}",
                 operator_id=case["operator_id"],
@@ -141,15 +141,19 @@ def run_degraded_scenario(db_path: Path, sample_dir: Path, config_path: Path) ->
             results.append(
                 {
                     "case_id": cid,
-                    "trap": case["trap"],
+                    "trap": case.get("trap"),
                     "verdict": resp.verdict,
                     "reason_code": resp.reason_code,
                     "refused": resp.refused,
                     "rewritten_query": resp.rewritten_query,
+                    "answer_text": resp.answer_text,
                     "cited_rev_ids": list(resp.cited_rev_ids),
+                    "association": (resp.association_expansion or {}).get("reason"),
+                    "ranking_changed": (resp.association_expansion or {}).get("ranking_changed"),
+                    "anchor_kept_first": (resp.association_expansion or {}).get("anchor_kept_first"),
                 }
             )
-        elif cid == "DEG-OVERLAP-WINDOW":
+        elif "conflict_revision" in case:
             try:
                 service.pruner.register_revision(case["conflict_revision"], allow_overlap=False)
                 results.append({"case_id": cid, "trap": case["trap"], "blocked": False})
@@ -223,6 +227,144 @@ def run_degraded_scenario(db_path: Path, sample_dir: Path, config_path: Path) ->
     }
 
 
+def _evaluate_delivery_expectations(resp: Any, expect: dict[str, Any]) -> list[dict[str, Any]]:
+    """Evaluate declarative acceptance expectations for one shift delivery case."""
+    checks: list[dict[str, Any]] = []
+
+    def record(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"check": name, "passed": bool(ok), "detail": detail})
+
+    if "verdict" in expect:
+        record("verdict", resp.verdict == expect["verdict"], f"actual={resp.verdict}")
+    if "reason_code" in expect:
+        record("reason_code", resp.reason_code == expect["reason_code"], f"actual={resp.reason_code}")
+    if "refused" in expect:
+        record("refused", bool(resp.refused) == bool(expect["refused"]), f"actual={resp.refused}")
+
+    answer = resp.answer_text or ""
+    for token in expect.get("answer_contains", []):
+        record(f"answer_contains:{token}", token in answer)
+    for token in expect.get("answer_forbidden", []):
+        record(f"answer_forbidden:{token}", token not in answer, "leaked into delivered answer")
+
+    envelope = json.dumps(resp.to_dict(), ensure_ascii=False)
+    for token in expect.get("envelope_forbidden", []):
+        record(f"envelope_forbidden:{token}", token not in envelope, "leaked into response envelope")
+
+    cited = list(resp.cited_rev_ids)
+    for token in expect.get("cited_contains", []):
+        record(f"cited_contains:{token}", token in cited, f"cited={cited}")
+    for token in expect.get("cited_not_contains", []):
+        record(f"cited_not_contains:{token}", token not in cited, f"cited={cited}")
+
+    pruned = list(resp.superseded_pruned_rev_ids)
+    for token in expect.get("pruned_contains", []):
+        record(f"pruned_contains:{token}", token in pruned, f"pruned={pruned}")
+
+    assoc_expect = expect.get("association")
+    if isinstance(assoc_expect, dict):
+        ae = resp.association_expansion or {}
+        for key in ("triggered", "reason", "ranking_changed", "anchor_kept_first"):
+            if key in assoc_expect:
+                record(f"association.{key}", ae.get(key) == assoc_expect[key], f"actual={ae.get(key)}")
+        for tag in assoc_expect.get("anchor_tags", []):
+            record(f"association.anchor_tags:{tag}", tag in list(ae.get("anchor_tags", [])))
+        for tag in assoc_expect.get("associated_tags_include", []):
+            record(
+                f"association.associated:{tag}",
+                tag in list(ae.get("associated_valve_pump_tags", [])),
+                f"actual={ae.get('associated_valve_pump_tags')}",
+            )
+        if "retrieval_first_is_anchor" in assoc_expect:
+            first = resp.retrieval_order[0] if resp.retrieval_order else None
+            anchor_chunk = ae.get("anchor_chunk_id")
+            ok = first == anchor_chunk if assoc_expect["retrieval_first_is_anchor"] else first != anchor_chunk
+            record(
+                "association.retrieval_first_is_anchor",
+                ok,
+                f"first={first} anchor_chunk={anchor_chunk}",
+            )
+        expected_src_revs = assoc_expect.get("sources_rev_ids")
+        if expected_src_revs:
+            src_revs = sorted({s.get("rev_id") for s in ae.get("sources", [])})
+            for rev_id in expected_src_revs:
+                record(f"association.sources_rev:{rev_id}", rev_id in src_revs, f"sources={src_revs}")
+
+    return checks
+
+
+def run_shift_delivery_scenario(db_path: Path, sample_dir: Path, config_path: Path) -> dict[str, Any]:
+    """Execute the declarative shift-delivery acceptance pack (prune-first, ACL sanitization, association)."""
+    service = open_service(db_path, config_path)
+    baseline = json.loads((sample_dir / "workshop_sop_baseline.json").read_text(encoding="utf-8"))
+    notices = json.loads((sample_dir / "sop_revision_notices.json").read_text(encoding="utf-8"))
+    pack = json.loads((sample_dir / "shift_delivery_cases.json").read_text(encoding="utf-8"))
+
+    service.ledger.seed_from_baseline(baseline)
+    for step in pack.get("setup", []):
+        action = step.get("action")
+        if action == "seed_baseline":
+            continue
+        if action == "supersede_notice":
+            notice = notices["superseding_notices"][int(step.get("notice_index", 0))]
+            service.pruner.supersede_revision(
+                old_rev_id=notice["superseded_rev_id"],
+                expected_lock_version=int(notice["expected_lock_version"]),
+                reason=notice["supersede_reason"],
+                new_revision=notice["new_revision"],
+            )
+        elif action == "register_revision":
+            service.pruner.register_revision(step["revision"], allow_overlap=False)
+        elif action == "supersede_revision":
+            service.pruner.supersede_revision(
+                old_rev_id=str(step["rev_id"]),
+                expected_lock_version=int(step["expected_lock_version"]),
+                reason=str(step.get("reason", "pack setup supersede")),
+                new_revision=step.get("new_revision"),
+            )
+        else:
+            raise ValueError(f"Unknown shift-delivery setup action: {action}")
+
+    results: list[dict[str, Any]] = []
+    for case in pack["cases"]:
+        req = ShiftQueryRequest(
+            session_id=f"DELIV-{case['case_id']}",
+            operator_id=case["operator_id"],
+            query=case["query"],
+            query_time=case.get("query_time", "2026-11-26T12:00:00Z"),
+            history=tuple(case.get("history", [])),
+        )
+        resp = service.ask_shift_question(req)
+        checks = _evaluate_delivery_expectations(resp, case.get("expect", {}))
+        results.append(
+            {
+                "case_id": case["case_id"],
+                "title": case.get("title", ""),
+                "passed": all(c["passed"] for c in checks),
+                "verdict": resp.verdict,
+                "reason_code": resp.reason_code,
+                "delivered_answer": resp.answer_text,
+                "rewritten_query": resp.rewritten_query,
+                "cited_rev_ids": list(resp.cited_rev_ids),
+                "superseded_pruned_rev_ids": list(resp.superseded_pruned_rev_ids),
+                "association_expansion": resp.association_expansion,
+                "retrieval_order": list(resp.retrieval_order),
+                "checks": checks,
+            }
+        )
+
+    passed_count = sum(1 for item in results if item["passed"])
+    return {
+        "scenario": "shift-delivery",
+        "dataset": pack.get("dataset", "shift_delivery_acceptance"),
+        "cases_total": len(results),
+        "cases_passed": passed_count,
+        "all_passed": passed_count == len(results),
+        "results": results,
+        "audit_summary": service.audit_summary(),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sop-rag-sentinel",
@@ -235,6 +377,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("demo", help="Run baseline + revision superseding + cache invalidation walkthrough")
     sub.add_parser("degraded", help="Run dirty/degraded safety, ACL, overlap, and OOD refusal walkthrough")
+    sub.add_parser(
+        "shift-delivery",
+        help="Run the shift-delivery acceptance pack (prune-first ACL, sanitized denial, association ranking)",
+    )
 
     p_ask = sub.add_parser("ask", help="Execute a shift SOP query")
     p_ask.add_argument("--operator", required=True, help="Operator ID (e.g. OP-101, OP-204, OP-309)")
@@ -242,6 +388,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--session-id", default="CLI-SHIFT", help="Conversation session ID")
     p_ask.add_argument("--query-time", default="2026-11-26T12:00:00Z", help="ISO-8601 UTC timestamp")
     p_ask.add_argument("--history-json", default="[]", help="JSON list of prior dialogue turns")
+    p_ask.add_argument(
+        "--reply-only",
+        action="store_true",
+        help="Deliver only the single operator-facing answer text (no JSON envelope)",
+    )
 
     p_sup = sub.add_parser("supersede", help="Supersede an SOP revision with optimistic locking")
     p_sup.add_argument("--old-rev-id", required=True, help="Existing revision ID to supersede")
@@ -292,6 +443,17 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
+    if args.command == "shift-delivery":
+        if args.db:
+            payload = run_shift_delivery_scenario(Path(args.db), sample_dir, config_path)
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                payload = run_shift_delivery_scenario(
+                    Path(tmp) / "shift_delivery.sqlite3", sample_dir, config_path
+                )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if payload.get("all_passed") else 3
+
     db_path = Path(args.db) if args.db else Path(
         os.environ.get("SOP_SENTINEL_DB", str(default_project_root() / "data" / "sop_sentinel.sqlite3"))
     )
@@ -308,6 +470,10 @@ def main(argv: list[str] | None = None) -> int:
             history=tuple(history),
         )
         resp = service.ask_shift_question(req)
+        if getattr(args, "reply_only", False):
+            # The existing Q&A entry can deliver exactly the one actionable reply.
+            print(resp.answer_text)
+            return 0
         print(json.dumps(resp.to_dict(), ensure_ascii=False, indent=2))
         return 0
 

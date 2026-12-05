@@ -4,11 +4,19 @@
 
 ```text
 manual_splitter (M1) ──┐
-                       ├──► role_gatekeeper (M3) ──► superseded_prune (M5) ──► dense_lex_merge (M4) ──► answer_verifier (M6) ──┐
-coref_resolver  (M2) ──┴──────────────────────────────────────────────────────► dense_lex_merge (M4)                           ├──► safety_transcript (M7)
-                                                                                                                               │
-core/sop_ledger.py (SQLite WAL) ◄──────────────────────────────────── M3 / M5 / M7 ────────────────────────────────────────────┘
+                       ├──► superseded_prune (M5) 【先：全量剔除废止/窗失效版本】
+coref_resolver  (M2) ──┴──────────────────────────► role_gatekeeper (M3) 【后：仅对现行 chunk 判岗位权限】
+                                                                 │
+                                                                 ▼
+                          equipment_association (M8) 【仅用本人已授权且现行有效的适用设备表补全关联阀泵】
+                                                                 │
+                                                                 ▼
+                       dense_lex_merge (M4) ──► answer_verifier (M6) ──┐
+                                                                      ├──► safety_transcript (M7)
+core/sop_ledger.py (SQLite WAL) ◄──────────────────────────── M3 / M5 / M7 ┘
 ```
+
+**交付顺序铁律（班组安全问答入口）**：每轮问询必须先执行 M5 版本剔除（墓碑 + 生效窗，与操作员无关），再执行 M3 岗位/防爆区仲裁。已废止版本即使正文写到操作员无权工段，其 chunk 也不得进入 ACL 裁决、不得触发 targeted deny、不得在对外答复中带出工段、防爆区或规则编号；它只出现在内部笔录的 `revision_audit.pruned_samples` 中。
 
 跨模块引用仅允许通过各子包公开门面（`__init__.py`、`contracts.py`、`service.py`），禁止跨模块直接导入内部算法引擎文件。
 
@@ -47,3 +55,11 @@ core/sop_ledger.py (SQLite WAL) ◄───────────────
 - `DENIED_BY_ACL` / `DENY_OPERATOR_TEMP_SUSPENDED` | `DENY_EX_ZONE_NO_CERT` | `DENY_CLEARANCE_INSUFFICIENT` | `DENY_NO_WHITELIST_MATCH`：岗位、防爆区持证或临时停岗权限拦截。
 - `REFUSED_UNGROUNDED_HAZARD` / `HAZARDOUS_OPERATION_UNGROUNDED`：检测到高危违规操作意图（短接联锁、强行开阀等），显式拒答。
 - `REFUSED_INSUFFICIENT_EVIDENCE` / `OOD_EQUIPMENT_OR_LOW_SUPPORT` | `NO_ACTIVE_AUTHORIZED_EVIDENCE`：OOD 设备位号或校准置信度低于安全阈值，显式拒答。
+
+## 6. 班组交付答复契约（`ShiftQueryResponse.answer_text`）
+
+1. **一份答复**：`POST /api/ask` 与 `cli ask` 每轮只产出一条 `answer_text`（逐句溯源的可执行规程条款，或一条安全拒答/授权引导）；`cli ask --reply-only` 仅打印该文本。
+2. **先版本后权限**：编排顺序固定为 M2 改写 → M5 全量剔除 → M3 仲裁现行 chunk → M8 关联补全 → M4 召回 → M6 核验 → M7 笔录。
+3. **越权对外脱敏**：凡 `DENIED_BY_ACL`（含停岗、防爆区无证、密级不足、白名单不匹配），`answer_text` 统一为「无法提供该规程内容……」+ 联系本班值班长（车间值班室）提交工段/防爆区授权申请的路径（文案由 `configs/sop_policy.json -> access_reply` 配置）。工段标识、`zone_*`、规则编号（`RULE-*`）、原因码（`DENY_*`）、操作员 ID 只保留在结构化 `reason_code` 与内部哈希链笔录 `payload.acl_audit` 中，不得进入 `answer_text`。
+4. **关联阀泵补全（M8）**：仅当查询含指代/关联请求信号时触发；锚点取原始查询位号与共指替换目标；关联阀泵只从「已通过 M5 且通过 M3」的 chunk 的 `【适用设备】` 表抽取（`FV/XV/TV/NV/P-*`）。补全后的查询重跑 M4 混合召回，`association_expansion.ranking_changed` 记录前后全量序；锚点设备所属规程族在基线序中的最佳证据块被稳定钉回 `retrieval_order[0]`（`anchor_kept_first=true`），补全不得把问到的设备挤出首条。响应新增 `association_expansion` 与 `retrieval_order` 两个可观测字段，并原样写入笔录 payload 的 `association` 段。
+5. **验收包**：`sample_data/shift_delivery_cases.json` + `cli shift-delivery` 以 5 个用例固化上述契约（含「废止旧版写到无权工段」陷阱与排序不变量），全部检查通过时退出码 0。

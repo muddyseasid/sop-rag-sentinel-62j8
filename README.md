@@ -8,7 +8,9 @@
 
 - **步骤/联锁分块与精确字符偏移 (`manual_splitter`)**：按化工规程步骤、`【联锁条件】`、`【防爆要求】`、`【应急处置】`切分，保护 `H₂SO₄`、`Cl₂`、`65.0℃`、`R-201` 等工艺词元不被截断，严格保持原始文本字符级 `[char_start, char_end)` 切片还原。
 - **班组多轮共指与受控束搜索改写 (`coref_resolver`)**：解析“这台釜”“那个切断阀”“那台泵”及省略主语问询，采用 Wu 长度归一化与 n-gram 重复阻断的受控束搜索，防止重复循环与短句偏置。
-- **岗位密级与防爆禁区权限仲裁 (`role_gatekeeper`)**：显式优先级表（`TEMP_SUSPEND_DENY > EX_ZONE_DENY > CLEARANCE_DENY > UNIT_ALLOW > DEFAULT_DENY`），规则顺序无关，在检索打分前硬裁剪越权工段规程。
+- **岗位密级与防爆禁区权限仲裁 (`role_gatekeeper`)**：显式优先级表（`TEMP_SUSPEND_DENY > EX_ZONE_DENY > CLEARANCE_DENY > UNIT_ALLOW > DEFAULT_DENY`），规则顺序无关；编排上**先剔除已废止版本、再对现行 chunk 做检索前硬裁剪**，废止旧版即使写到无权工段也不会触发拒答或泄露工段/防爆区/规则编号。
+- **越权答复脱敏与值班长授权路径 (`safety_transcript.access_reply`)**：确实越权时，对外交付的唯一答复只说明「无法提供」并给出联系本班值班长（车间值班室）提交工段/防爆区授权申请的路径；原因码、规则号与工段/防爆区标识仅保留在结构化裁决与哈希链笔录中。
+- **授权现行适用设备关联阀泵补全 (`equipment_association`)**：指代/关联问询只按操作员**本人已授权且现行有效**规程的 `【适用设备】` 表补全 FV/XV/TV/NV 阀与 P 泵；补全重跑混合召回并真实改变排序，同时把问到的锚点设备所属规程的最佳证据稳定钉在首条（`ranking_changed=true` 且 `anchor_kept_first=true`）。
 - **BM25 与工艺向量异构融合 (`dense_lex_merge`)**：融合 Okapi BM25 词法召回与 64 维化工工艺语义向量余弦召回，通过 RRF 与经验分位数排名实现常数倍缩放不变性。
 - **规程生效窗重叠检测与废止缓存失效 (`superseded_prune`)**：检测同规程多修订版生效时间窗重叠冲突，通过 SQLite WAL 事务与乐观锁版本号提交废止并写入墓碑表，同步作废陈旧检索缓存。
 - **温度缩放校准与高危操作拒答 (`answer_verifier`)**：在验证集上拟合温度参数 $T^*$ 降低 ECE 与 NLL，逐句溯源核对引用偏移，对短接联锁、强行开阀等无依据高危问询及 OOD 设备位号显式拒答。
@@ -26,11 +28,19 @@ PYTHONPATH=src python3 -m sop_rag_sentinel.cli demo
 # 3. 运行脏数据与安全退化演示（越权、停岗、高危拒答、时间窗重叠、陈旧锁冲突）
 PYTHONPATH=src python3 -m sop_rag_sentinel.cli degraded
 
+# 3b. 班组交付验收包（先废止后权限、旧版无权工段不泄露、越权脱敏+值班长授权路径、
+#     关联阀泵补全改变排序且问到设备保持首条；5/5 检查通过退出码 0）
+PYTHONPATH=src python3 -m sop_rag_sentinel.cli shift-delivery
+
 # 4. 单轮问询 / 修订废止 / 岗位状态变更 / 笔录校验
 PYTHONPATH=src python3 -m sop_rag_sentinel.cli ask \
   --operator OP-204 \
   --query "这台釜超温触发联锁时，紧急切断阀怎么动作？" \
   --history-json '[{"role":"operator","text":"正在巡检氯化反应釜 R-201"}]'
+
+# 4b. 只交付一份可执行答复文本（不带 JSON 信封；越权时为脱敏授权引导）
+PYTHONPATH=src python3 -m sop_rag_sentinel.cli ask --operator OP-309 \
+  --query "硝化釜 R-305 的混酸联锁温度是多少？" --reply-only
 
 PYTHONPATH=src python3 -m sop_rag_sentinel.cli transcript --verify-chain
 
@@ -48,8 +58,8 @@ curl http://127.0.0.1:18219/routes
 
 ## 目录结构
 
-- `configs/sop_policy.json`：分块、束搜索、BM25/RRF 融合、温度校准、高危词表与 ACL 优先级配置。
-- `sample_data/`：化工车间基线规程与权限包、修订废止通知包、脏数据与越权退化场景包。
+- `configs/sop_policy.json`：分块、束搜索、BM25/RRF 融合、温度校准、高危词表、ACL 优先级、越权脱敏文案（`access_reply`）与关联补全（`equipment_association`）配置。
+- `sample_data/`：化工车间基线规程与权限包、修订废止通知包、脏数据与越权退化场景包、班组交付验收包（`shift_delivery_cases.json`）。
 - `src/sop_rag_sentinel/core/sop_ledger.py`：SQLite WAL 持久化账本（规程版本、墓碑、操作员、ACL 规则、缓存、安全笔录）。
-- `src/sop_rag_sentinel/{manual_splitter,coref_resolver,role_gatekeeper,dense_lex_merge,superseded_prune,answer_verifier,safety_transcript}/`：7 个物理隔离的业务子包。
-- `docs/DEPTH.md` 与 `docs/SPEC.md`：模块边界、陷阱登记与接口数据契约规范。
+- `src/sop_rag_sentinel/{manual_splitter,coref_resolver,role_gatekeeper,superseded_prune,equipment_association,dense_lex_merge,answer_verifier,safety_transcript}/`：8 个物理隔离的业务子包；编排顺序与脱敏答复见 `safety_transcript/service.py`、`safety_transcript/access_reply.py`。
+- `docs/DEPTH.md` 与 `docs/SPEC.md`：模块边界、陷阱登记与接口数据契约规范（含第 6 节班组交付答复契约）。

@@ -27,6 +27,7 @@ def build_transcript_payload(
     verification_dict: dict[str, Any],
     denied_chunk_samples: list[dict[str, Any]],
     pruned_chunk_samples: list[dict[str, Any]],
+    association_dict: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble structured audit evidence covering coref, ACL blocks, superseded prunes, and citations."""
     return {
@@ -35,6 +36,7 @@ def build_transcript_payload(
             "resolved_entities": coref_dict.get("resolved_entities", []),
             "blocked_repeat_count": coref_dict.get("blocked_repeat_count", 0),
         },
+        "association": association_dict or {"triggered": False, "reason": "NOT_RECORDED"},
         "acl_audit": {
             **acl_summary,
             "denied_samples": denied_chunk_samples[:6],

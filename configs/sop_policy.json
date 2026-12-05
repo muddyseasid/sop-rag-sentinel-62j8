@@ -46,5 +46,21 @@
     "CLEARANCE_DENY": 800,
     "UNIT_ALLOW": 500,
     "DEFAULT_DENY": 0
+  },
+  "access_reply": {
+    "external_denial_text": "无法提供该规程内容：您当前的岗位权限或防爆区持证范围内，没有可向您出示的现行有效规程。",
+    "authorization_path_lines": [
+      "授权路径：请联系值班长申请授权，由值班长（车间值班室）登记所需查询的工段与防爆区；",
+      "值班长核对岗位资质后提交授权申请，经审批并在权限系统生效；",
+      "授权生效后，请回到本安全问答入口重新提问。"
+    ],
+    "shift_leader_contact": "值班长 / 车间值班室"
+  },
+  "equipment_association": {
+    "enabled": true,
+    "trigger_on_reference": true,
+    "valve_pump_only": true,
+    "anchor_pin_first": true,
+    "max_associated_tags": 8
   }
 }

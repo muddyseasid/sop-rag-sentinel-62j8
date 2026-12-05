@@ -1,4 +1,19 @@
-"""Service facade coordinating M1-M6 retrieval pipeline with tamper-evident safety transcripts."""
+"""Service facade coordinating M1-M6 retrieval pipeline with tamper-evident safety transcripts.
+
+Pipeline order (security-critical):
+
+1. Multi-turn coreference rewrite (M2).
+2. Revision pruning (M5): tombstones / effective windows are removed first,
+   globally and independently of the asking operator.
+3. Role / Ex-zone arbitration (M3) runs only on the surviving current chunks,
+   so an abolished revision that happened to describe an unauthorized work
+   section can never trigger an ACL denial or leak unit/zone/rule identifiers.
+4. Grounded associated valve/pump completion (equipment_association) is built
+   exclusively from the operator's authorized + currently effective scopes;
+   it changes recall ordering while pinning the asked equipment to hit one.
+5. Hybrid retrieval (M4) and calibrated answer verification (M6).
+6. Tamper-evident transcript persistence (M7).
+"""
 
 from __future__ import annotations
 
@@ -10,10 +25,14 @@ from sop_rag_sentinel.answer_verifier.service import AnswerVerifierService
 from sop_rag_sentinel.core.sop_ledger import SopLedger
 from sop_rag_sentinel.coref_resolver.service import CorefResolverService
 from sop_rag_sentinel.dense_lex_merge.service import DenseLexMergeService
+from sop_rag_sentinel.equipment_association.service import EquipmentAssociationService
 from sop_rag_sentinel.manual_splitter.contracts import SopChunk
 from sop_rag_sentinel.manual_splitter.service import ManualSplitterService
 from sop_rag_sentinel.role_gatekeeper.contracts import ClearanceDecision
 from sop_rag_sentinel.role_gatekeeper.service import RoleGatekeeperService
+from sop_rag_sentinel.safety_transcript.access_reply import (
+    build_external_acl_denial_answer,
+)
 from sop_rag_sentinel.safety_transcript.audit_recorder import (
     build_transcript_payload,
     make_transcript_id,
@@ -45,6 +64,7 @@ class SafetyTranscriptService:
         self.pruner = SupersededPruneService(ledger)
         self.ranker = DenseLexMergeService.from_policy(ledger.config)
         self.verifier = AnswerVerifierService.from_policy(ledger.config)
+        self.associations = EquipmentAssociationService.from_policy(ledger.config)
 
     @staticmethod
     def _find_targeted_denied_decision(
@@ -53,7 +73,12 @@ class SafetyTranscriptService:
         denied_decisions: tuple[ClearanceDecision, ...],
         all_chunks_by_id: dict[str, SopChunk],
     ) -> ClearanceDecision | None:
-        """Detect when the query explicitly targets equipment/units blocked by ACL."""
+        """Detect when the query explicitly targets equipment/units blocked by ACL.
+
+        ``denied_decisions`` only covers chunks that survived revision pruning:
+        abolished revisions are removed before arbitration and therefore can
+        never produce a targeted denial.
+        """
         if not denied_decisions:
             return None
         if not authorized_chunks:
@@ -103,7 +128,17 @@ class SafetyTranscriptService:
         all_chunks = self.splitter.split_corpus(revisions)
         chunks_by_id = {c.chunk_id: c for c in all_chunks}
 
-        gate_result = self.gatekeeper.filter_chunks_for_operator(request.operator_id, all_chunks)
+        # Step 1 — version validity first: abolish tombstones and out-of-window
+        # revisions across the whole corpus, before any role judgement.
+        prune_result = self.pruner.prune_chunks(list(all_chunks), request.query_time)
+        version_active_chunks = list(prune_result.active_chunks)
+
+        # Step 2 — role/position permission second, on current revisions only.
+        gate_result = self.gatekeeper.filter_chunks_for_operator(
+            request.operator_id, version_active_chunks
+        )
+        authorized_chunks = list(gate_result.authorized_chunks)
+
         targeted_deny = self._find_targeted_denied_decision(
             rewritten_query=rewritten,
             authorized_chunks=gate_result.authorized_chunks,
@@ -111,25 +146,44 @@ class SafetyTranscriptService:
             all_chunks_by_id=chunks_by_id,
         )
 
-        prune_result = self.pruner.prune_chunks(list(gate_result.authorized_chunks), request.query_time)
+        association_dict: dict[str, Any] | None = None
+        retrieval_order: tuple[str, ...] = ()
 
         if targeted_deny is not None:
+            # Genuine overreach against a CURRENT revision. The structured
+            # verdict/reason_code and the audit samples retain full governance
+            # detail; the single reply delivered to the worker is sanitized and
+            # routes them to the shift leader for authorization.
+            external_reply = build_external_acl_denial_answer(self.ledger.config)
             verification = VerificationResult(
                 verdict="DENIED_BY_ACL",
                 reason_code=targeted_deny.reason_code,
                 refused=True,
-                answer_text=(
-                    f"权限拦截（{targeted_deny.reason_code}）：操作员 {request.operator_id} "
-                    f"无权访问工段 {targeted_deny.workshop_unit}（防爆区 {targeted_deny.ex_zone}）规程，"
-                    f"命中规则 {targeted_deny.matched_rule_id}（优先级 {targeted_deny.priority}）。"
-                ),
+                answer_text=external_reply,
                 raw_confidence=1.0,
                 calibrated_confidence=1.0,
                 temperature=self.verifier.config.temperature,
                 cited_rev_ids=(),
             )
         else:
-            retrieval = self.ranker.retrieve(rewritten, list(prune_result.active_chunks))
+            # Step 3 — reference completion of associated valves/pumps grounded
+            # solely in this operator's authorized + active applicable scopes.
+            expansion, retrieval_override = self.associations.build(
+                original_query=request.query,
+                rewritten_query=rewritten,
+                coref=coref_res,
+                chunks=authorized_chunks,
+                ranker=self.ranker,
+            )
+            association_dict = expansion.to_dict()
+            if retrieval_override is not None:
+                retrieval = retrieval_override
+            else:
+                retrieval = self.ranker.retrieve(rewritten, authorized_chunks)
+            retrieval_order = tuple(hit.chunk.chunk_id for hit in retrieval.hits)
+            # Verification grounds against the semantic rewritten query (not the
+            # tag-augmented expansion) so added association tags cannot trigger
+            # spurious OOD equipment refusals.
             verification = self.verifier.verify(rewritten, list(retrieval.hits))
 
         payload = build_transcript_payload(
@@ -139,6 +193,7 @@ class SafetyTranscriptService:
             verification_dict=verification.to_dict(),
             denied_chunk_samples=[d.to_dict() for d in gate_result.denied_decisions[:6]],
             pruned_chunk_samples=[p.to_dict() for p in prune_result.pruned_records[:6]],
+            association_dict=association_dict,
         )
         cacheable = {
             "verdict": verification.verdict,
@@ -150,6 +205,8 @@ class SafetyTranscriptService:
             "acl_blocked_count": len(gate_result.denied_decisions),
             "superseded_pruned_rev_ids": sorted({p.rev_id for p in prune_result.pruned_records}),
             "clause_traces": [c.to_dict() for c in verification.clause_traces],
+            "association_expansion": association_dict,
+            "retrieval_order": list(retrieval_order),
             "audit_payload": payload,
         }
         self.pruner.store_cache(
@@ -209,6 +266,8 @@ class SafetyTranscriptService:
             superseded_pruned_rev_ids=tuple(cached_payload.get("superseded_pruned_rev_ids", [])),
             clause_traces=tuple(cached_payload.get("clause_traces", [])),
             record_hash=str(stored["record_hash"]),
+            association_expansion=cached_payload.get("association_expansion"),
+            retrieval_order=tuple(cached_payload.get("retrieval_order", ()) or ()),
         )
 
     def list_transcripts(self, limit: int = 50, session_id: str | None = None) -> list[SafetyTranscriptEntry]:

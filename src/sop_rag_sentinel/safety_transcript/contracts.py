@@ -104,6 +104,8 @@ class ShiftQueryResponse:
     superseded_pruned_rev_ids: tuple[str, ...]
     clause_traces: tuple[dict[str, Any], ...]
     record_hash: str
+    association_expansion: dict[str, Any] | None = None
+    retrieval_order: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,4 +126,6 @@ class ShiftQueryResponse:
             "superseded_pruned_rev_ids": list(self.superseded_pruned_rev_ids),
             "clause_traces": list(self.clause_traces),
             "record_hash": self.record_hash,
+            "association_expansion": self.association_expansion,
+            "retrieval_order": list(self.retrieval_order),
         }
